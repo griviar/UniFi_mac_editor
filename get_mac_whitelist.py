@@ -1,6 +1,8 @@
 import requests
 import urllib3
 import os
+import csv
+import argparse
 from dotenv import load_dotenv
 from datetime import datetime
 
@@ -14,7 +16,8 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 controller_url = os.getenv("UNIFI_CONTROLLER")
 username = os.getenv("UNIFI_USERNAME")
 password = os.getenv("UNIFI_PASSWORD")
-site = os.getenv("UNIFI_SITE")  # Замените, если у вас другой site name в UniFi
+site = os.getenv("UNIFI_SITE")
+ssid_name = os.getenv("UNIFI_SSID")
 
 # Проверка
 if not username or not password or not site:
@@ -29,15 +32,12 @@ session.verify = False
 
 # Вход
 def login():
-    login_data = {"username": username, "password": password}
     url = f"{controller_url}/api/auth/login"
-    resp = session.post(url, json=login_data)
+    resp = session.post(url, json={"username": username, "password": password})
     resp.raise_for_status()
-
     csrf_token = session.cookies.get("TOKEN")
     if not csrf_token:
         raise RuntimeError("Не удалось получить CSRF-токен из ответа.")
-
     session.headers.update({"x-csrf-token": csrf_token})
 
 
@@ -59,23 +59,25 @@ def get_user_stats():
 
 def format_timestamp(ts):
     if not ts:
-        return "никогда"
+        return "Never"
     return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
 
 
 # Основной код
-def main():
+def main(output_file=None):
     login()
 
     wlan_list = get_wlanconf()
-    gk_wlan = next((wlan for wlan in wlan_list if wlan.get("name") == "GKINH"), None)
+    target_wlan = next(
+        (wlan for wlan in wlan_list if wlan.get("name") == ssid_name), None
+    )
 
-    if not gk_wlan:
-        print("❌ Wi-Fi сеть с именем 'GK' не найдена.")
+    if not target_wlan:
+        print(f"❌ Wi-Fi сеть с именем {ssid_name} не найдена.")
         return
 
-    mac_filter_enabled = gk_wlan.get("mac_filter_enabled", False)
-    mac_filter_list = gk_wlan.get("mac_filter_list", [])
+    mac_filter_enabled = target_wlan.get("mac_filter_enabled", False)
+    mac_filter_list = target_wlan.get("mac_filter_list", [])
 
     print(
         f"✅ MAC-фильтрация {'включена' if mac_filter_enabled else 'отключена'} для сети 'GKINH'"
@@ -88,15 +90,41 @@ def main():
     users = get_user_stats()
     user_by_mac = {u["mac"].lower(): u for u in users}
 
-    print("📋 Разрешённые MAC-адреса:")
+    rows = []
     for mac in mac_filter_list:
         user = user_by_mac.get(mac.lower())
-        last_seen = format_timestamp(user.get("last_seen")) if user else "никогда"
-        hostname = user.get("hostname") if user else "-"
+        row = {
+            "MAC-адрес": mac.upper(),
+            "Последнее подключение": (
+                format_timestamp(user.get("last_seen")) if user else "Never"
+            ),
+            "Имя хоста": user.get("hostname", "") if user else "",
+            "SSID": user.get("essid", "") if user else "",
+        }
+        rows.append(row)
+
+    if output_file:
+        with open(output_file, "w", newline="", encoding="utf-8") as csvfile:
+            fieldnames = ["MAC-адрес", "Последнее подключение", "Имя хоста", "SSID"]
+            writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(rows)
+        print(f"✅ Список MAC-адресов сохранён в {output_file}")
+    else:
         print(
-            f" - {mac.upper():17} | Последнее подключение: {last_seen:19} | Hostname: {hostname}"
+            f"✅ MAC-фильтрация {'включена' if mac_filter_enabled else 'отключена'} для '{ssid_name}'"
         )
+        for row in rows:
+            print(
+                f" - {row['MAC-адрес']:17} | Последнее подключение: {row['Последнее подключение']:19} | Hostname: {row['Имя хоста']}"
+            )
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(
+        description="Экспорт whitelist MAC-адресов из UniFi OS"
+    )
+    parser.add_argument("-o", "--output", help="Имя CSV-файла для сохранения")
+    args = parser.parse_args()
+
+    main(output_file=args.output)
